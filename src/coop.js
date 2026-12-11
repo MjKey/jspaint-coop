@@ -23,6 +23,7 @@ let cursorLastSent = 0;
 
 const peers = new Map(); // peerId -> { name, color, $cursor, lastSeen }
 const chunkBuffers = new Map(); // msgId -> { parts: [], received: 0, total: 0 }
+const pendingRemotePatches = []; // очередь патчей, пришедших пока зажата мышь
 
 // --- Вспомогательные функции ---
 
@@ -63,11 +64,22 @@ function captureSnapshot() {
 	prevSnapshotCanvas.ctx.drawImage(main_canvas, 0, 0);
 }
 
-function computeDirtyRect() {
+function computeDiffPatch() {
 	const w = main_canvas.width;
 	const h = main_canvas.height;
-	if (!prevSnapshotCanvas || prevSnapshotCanvas.width !== w || prevSnapshotCanvas.height !== h) {
-		return { x: 0, y: 0, w, h, full: true };
+
+	if (!prevSnapshotCanvas) {
+		captureSnapshot();
+		return null;
+	}
+
+	// Если холст расширился (Progressive Canvas Width/Height), сохраняем старый снимок
+	if (prevSnapshotCanvas.width !== w || prevSnapshotCanvas.height !== h) {
+		const resized = make_canvas(w, h);
+		resized.ctx.fillStyle = "#ffffff";
+		resized.ctx.fillRect(0, 0, w, h);
+		resized.ctx.drawImage(prevSnapshotCanvas, 0, 0);
+		prevSnapshotCanvas = resized;
 	}
 
 	const curr = main_ctx.getImageData(0, 0, w, h).data;
@@ -96,16 +108,43 @@ function computeDirtyRect() {
 
 	const rw = maxX - minX + 1;
 	const rh = maxY - minY + 1;
-	const isMostlyFull = (rw * rh) > (w * h * 0.6);
-	return isMostlyFull
-		? { x: 0, y: 0, w, h, full: true }
-		: { x: minX, y: minY, w: rw, h: rh, full: false };
-}
 
-function encodeRegion(x, y, w, h) {
-	const tmp = make_canvas(w, h);
-	tmp.ctx.drawImage(main_canvas, x, y, w, h, 0, 0, w, h);
-	return tmp.toDataURL("image/png");
+	// Прозрачный холст: копируем ТОЛЬКО изменившиеся пиксели
+	const diffCanvas = make_canvas(rw, rh);
+	const diffImg = diffCanvas.ctx.createImageData(rw, rh);
+	const d = diffImg.data;
+
+	for (let dy = 0; dy < rh; dy++) {
+		const srcRow = (minY + dy) * w * 4;
+		const dstRow = dy * rw * 4;
+		for (let dx = 0; dx < rw; dx++) {
+			const si = srcRow + (minX + dx) * 4;
+			if (
+				curr[si] !== prev[si] ||
+				curr[si + 1] !== prev[si + 1] ||
+				curr[si + 2] !== prev[si + 2] ||
+				curr[si + 3] !== prev[si + 3]
+			) {
+				const di = dstRow + dx * 4;
+				d[di] = curr[si];
+				d[di + 1] = curr[si + 1];
+				d[di + 2] = curr[si + 2];
+				d[di + 3] = curr[si + 3];
+			}
+		}
+	}
+
+	diffCanvas.ctx.putImageData(diffImg, 0, 0);
+
+	// Обновляем prevSnapshotCanvas только отправленными пикселями
+	prevSnapshotCanvas.ctx.drawImage(diffCanvas, minX, minY);
+
+	return {
+		x: minX,
+		y: minY,
+		full: false,
+		data: diffCanvas.toDataURL("image/png"),
+	};
 }
 
 function updateStatusBadge() {
@@ -177,9 +216,31 @@ function handleBouncePacket(packet, data) {
 
 // --- Применение удалённых данных ---
 
+function queueOrApplyRemotePatch(uri, x = 0, y = 0, isFull = false) {
+	if (window.pointer_active) {
+		pendingRemotePatches.push({ uri, x, y, isFull });
+		return;
+	}
+	applyRemoteImage(uri, x, y, isFull);
+}
+
+function flushPendingRemotePatches() {
+	if (window.pointer_active || pendingRemotePatches.length === 0) return;
+	const batch = pendingRemotePatches.splice(0, pendingRemotePatches.length);
+	for (const p of batch) {
+		applyRemoteImage(p.uri, p.x, p.y, p.isFull);
+	}
+}
+
 function applyRemoteImage(uri, x = 0, y = 0, isFull = false) {
 	const img = new Image();
 	img.onload = () => {
+		// Если игрок успел зажать мышь, пока картинка декодировалась — откладываем
+		if (window.pointer_active) {
+			pendingRemotePatches.push({ uri, x, y, isFull });
+			return;
+		}
+
 		isApplyingRemote = true;
 		undoable({
 			name: "Co-op Sync",
@@ -190,7 +251,14 @@ function applyRemoteImage(uri, x = 0, y = 0, isFull = false) {
 			}
 			main_ctx.drawImage(img, x, y);
 		});
-		captureSnapshot();
+
+		// Не трогаем неотправленные локальные штрихи — дорисовываем в снимок только чужие пиксели
+		if (isFull || !prevSnapshotCanvas) {
+			captureSnapshot();
+		} else {
+			prevSnapshotCanvas.ctx.drawImage(img, x, y);
+		}
+
 		calculate_similarity?.();
 		isApplyingRemote = false;
 	};
@@ -282,7 +350,7 @@ function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, re
 		`Взять рисунок комнаты (${remoteSim.toFixed(1)}%)${remoteWins ? " ★" : ""}`,
 		() => {
 			if (remoteGoalUri) applyRemoteGoal(remoteGoalUri);
-			applyRemoteImage(remoteCanvasUri, 0, 0, true);
+			queueOrApplyRemotePatch(remoteCanvasUri, 0, 0, true);
 			$w.close();
 		}
 	);
@@ -405,7 +473,7 @@ function handleCoopPayload(fromId, senderName, payload) {
 			} else if (!payload.blank && localBlank) {
 				// У нас пусто, у напарника есть рисунок — молча берём его
 				if (payload.goal) applyRemoteGoal(payload.goal);
-				applyRemoteImage(payload.canvas, 0, 0, true);
+				queueOrApplyRemotePatch(payload.canvas, 0, 0, true);
 			} else if (!payload.blank && !localBlank) {
 				// Рисовали оба — показываем выбор (или приоритет по %)
 				showConflictDialog(senderName, payload.similarity || 0, localSim, payload.canvas, payload.goal);
@@ -413,7 +481,7 @@ function handleCoopPayload(fromId, senderName, payload) {
 			break;
 		}
 		case "patch": {
-			applyRemoteImage(payload.data, payload.x, payload.y, payload.full);
+			queueOrApplyRemotePatch(payload.data, payload.x, payload.y, payload.full);
 			break;
 		}
 		case "goal": {
@@ -458,18 +526,13 @@ function broadcastGoal() {
 
 const sendDirtyPatchSoon = debounce(() => {
 	if (isApplyingRemote || !apClient || !roomTag) return;
-	const rect = computeDirtyRect();
-	if (!rect) return;
-	const data = encodeRegion(rect.x, rect.y, rect.w, rect.h);
-	captureSnapshot();
+	const patch = computeDiffPatch();
+	if (!patch) return;
 	sendCoopMessage({
 		type: "patch",
-		x: rect.x,
-		y: rect.y,
-		full: rect.full,
-		data,
+		...patch,
 	});
-}, 120);
+}, 80);
 
 // --- Публичный API ---
 
@@ -508,6 +571,10 @@ export function initCoop(client, rawRoomCode) {
 		if (!isApplyingRemote) {
 			broadcastGoal();
 		}
+	});
+
+	$G.on("pointerup.coop", () => {
+		setTimeout(flushPendingRemotePatches, 0);
 	});
 
 	$canvas.on("pointermove.coop", (e) => {
@@ -549,6 +616,7 @@ export function cleanupCoop() {
 	}
 	peers.clear();
 	chunkBuffers.clear();
+	pendingRemotePatches.length = 0;
 
 	$statusCoop?.remove();
 	$statusCoop = null;

@@ -73,11 +73,16 @@ $("<button>Connect!</button>").on("click", function () {
 					}
 				});
 			}
+			const coopRoom = $("[name=apcoop]").val();
+			if (coopRoom && coopRoom.trim()) {
+				initCoop(client, coopRoom);
+			}
 			client.messages.on("message", onMessage);
 			client.items.on("itemsReceived", onReceive);
 			client.socket.on("disconnected", function () {
 				client.messages.off("message", onMessage);
 				client.items.off("itemsReceived", onReceive);
+				cleanupCoop();
 				$ap_options_window.show();
 			});
 			$ap_options_window.hide();

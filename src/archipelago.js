@@ -21,7 +21,7 @@ client.messages.on("message", (content) => {
 
 var $ap_options_window = $Window({ title: "Archipelago Connection Options", minimizeButton: false, maximizeButton: false, closeButton: false })
 	.addClass("maximized").addClass("focused").css({ left: 0, top: 0, width: "100vw", height: "100vh" });
-$ap_options_window.$content.append('<p><label>Host: <input name="aphost" value="archipelago.gg"></label></p><p><label>Port: <input name="apport" placeholder="38281"></label></p><p><label>Slot name: <input name="apslot"></label></p><p><label>Password: <input name="appass"></label></p>' + '<p><label>Host: <input name="aphost" value="archipelago.gg"></label></p>' +
+$ap_options_window.$content.append('<p><label>Host: <input name="aphost" value="archipelago.gg"></label></p>' +
 	'<p><label>Port: <input name="apport" placeholder="38281"></label></p>' +
 	'<p><label>Slot name: <input name="apslot"></label></p>' +
 	'<p><label>Password: <input name="appass"></label></p>' +

@@ -3,6 +3,7 @@ import { calculate_similarity, clear, image_invert_colors, reset_canvas_and_hist
 import { show_help } from "./help.js";
 import { flip_horizontal, flip_vertical } from "./image-manipulation.js";
 import { tools } from "./tools.js";
+import { cleanupCoop, initCoop } from "./coop.js";
 
 // Create a new instance of the Client class.
 const client = new Client();

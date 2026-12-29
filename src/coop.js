@@ -5,6 +5,9 @@ import { calculate_similarity, undoable } from "./functions.js";
 import { $G, debounce, get_help_folder_icon, make_canvas, to_canvas_coords } from "./helpers.js";
 
 const CHUNK_SIZE = 24000; // безопасный размер чанка для AP WebSocket
+const CHUNK_BATCH_SIZE = 4;
+const CHUNK_INTERVAL_MS = 15;
+const CHUNK_TTL_MS = 30000;
 const CURSOR_THROTTLE_MS = 80;
 
 const peerId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -16,13 +19,20 @@ cursorImage.src = "images/cursors/default.png";
 let apClient = null;
 let roomTag = null;
 let roomCode = "";
-let isApplyingRemote = false;
+let isApplyingRemoteCanvas = false;
+let isApplyingRemoteGoal = false;
+let initialSyncDone = false;
+let localStateAuthoritative = false;
+let remoteGoalApplySeq = 0;
 let prevSnapshotCanvas = null;
 let $statusCoop = null;
 let cursorLastSent = 0;
+let sendQueue = [];
+let sendQueueTimer = null;
+let helloTimer = null;
 
 const peers = new Map(); // peerId -> { name, color, $cursor, lastSeen }
-const chunkBuffers = new Map(); // msgId -> { parts: [], received: 0, total: 0 }
+const chunkBuffers = new Map(); // msgId -> { parts: [], received: 0, total: 0, createdAt }
 const pendingRemotePatches = []; // очередь патчей, пришедших пока зажата мышь
 
 // --- Вспомогательные функции ---
@@ -153,10 +163,29 @@ function updateStatusBadge() {
 	$statusCoop.text(`Co-op [${roomCode}]: ${count}`);
 }
 
-// --- Транспорт поверх AP Bounce (с чанкингом) ---
+// --- Транспорт поверх AP Bounce (с чанкингом и очередью отправки) ---
 
-function sendCoopMessage(payload) {
+function pumpSendQueue() {
+	if (!apClient || !roomTag || sendQueue.length === 0) {
+		sendQueueTimer = null;
+		return;
+	}
+	const batch = sendQueue.splice(0, CHUNK_BATCH_SIZE);
+	for (const item of batch) {
+		apClient.bounce({ tags: [roomTag] }, item.packet);
+	}
+	if (sendQueue.length > 0) {
+		sendQueueTimer = setTimeout(pumpSendQueue, CHUNK_INTERVAL_MS);
+	} else {
+		sendQueueTimer = null;
+	}
+}
+
+function sendCoopMessage(payload, category = null) {
 	if (!apClient || !roomTag) return;
+	if (category) {
+		sendQueue = sendQueue.filter((item) => item.category !== category);
+	}
 	const serialized = JSON.stringify(payload);
 
 	if (serialized.length <= CHUNK_SIZE) {
@@ -173,12 +202,27 @@ function sendCoopMessage(payload) {
 	const total = Math.ceil(serialized.length / CHUNK_SIZE);
 	for (let idx = 0; idx < total; idx++) {
 		const chunk = serialized.slice(idx * CHUNK_SIZE, (idx + 1) * CHUNK_SIZE);
-		apClient.bounce({ tags: [roomTag] }, {
-			coop: true,
-			peerId,
-			sender: apClient.name,
-			chunk: { msgId, idx, total, data: chunk },
+		sendQueue.push({
+			category,
+			packet: {
+				coop: true,
+				peerId,
+				sender: apClient.name,
+				chunk: { msgId, idx, total, data: chunk },
+			},
 		});
+	}
+	if (!sendQueueTimer) {
+		pumpSendQueue();
+	}
+}
+
+function pruneChunkBuffers() {
+	const now = Date.now();
+	for (const [msgId, entry] of chunkBuffers.entries()) {
+		if (now - entry.createdAt > CHUNK_TTL_MS) {
+			chunkBuffers.delete(msgId);
+		}
 	}
 }
 
@@ -187,10 +231,14 @@ function handleBouncePacket(packet, data) {
 	if (!data?.coop || data.peerId === peerId) return;
 
 	if (data.chunk) {
+		pruneChunkBuffers();
 		const { msgId, idx, total, data: chunkStr } = data.chunk;
+		if (!msgId || !Number.isInteger(idx) || !Number.isInteger(total) || idx < 0 || idx >= total || total <= 0) {
+			return;
+		}
 		let entry = chunkBuffers.get(msgId);
 		if (!entry) {
-			entry = { parts: new Array(total), received: 0, total };
+			entry = { parts: new Array(total), received: 0, total, createdAt: Date.now() };
 			chunkBuffers.set(msgId, entry);
 		}
 		if (entry.parts[idx] === undefined) {
@@ -241,38 +289,56 @@ function applyRemoteImage(uri, x = 0, y = 0, isFull = false) {
 			return;
 		}
 
-		isApplyingRemote = true;
-		undoable({
-			name: "Co-op Sync",
-			icon: get_help_folder_icon("p_database.png"),
-		}, () => {
-			if (isFull) {
-				main_ctx.clearRect(0, 0, main_canvas.width, main_canvas.height);
+		isApplyingRemoteCanvas = true;
+		try {
+			undoable({
+				name: "Co-op Sync",
+				icon: get_help_folder_icon("p_database.png"),
+			}, () => {
+				if (isFull) {
+					main_ctx.clearRect(0, 0, main_canvas.width, main_canvas.height);
+				}
+				main_ctx.drawImage(img, x, y);
+			});
+
+			// Не трогаем неотправленные локальные штрихи — дорисовываем в снимок только чужие пиксели
+			if (isFull || !prevSnapshotCanvas) {
+				captureSnapshot();
+			} else {
+				prevSnapshotCanvas.ctx.drawImage(img, x, y);
 			}
-			main_ctx.drawImage(img, x, y);
-		});
 
-		// Не трогаем неотправленные локальные штрихи — дорисовываем в снимок только чужие пиксели
-		if (isFull || !prevSnapshotCanvas) {
-			captureSnapshot();
-		} else {
-			prevSnapshotCanvas.ctx.drawImage(img, x, y);
+			calculate_similarity?.();
+		} finally {
+			isApplyingRemoteCanvas = false;
 		}
-
-		calculate_similarity?.();
-		isApplyingRemote = false;
 	};
 	img.src = uri;
 }
 
-function applyRemoteGoal(uri) {
+function applyRemoteGoal(uri, isCustom = true) {
 	if (!uri) return;
-	isApplyingRemote = true;
-	$goal_image.attr("src", uri);
-	// goal_canvas обновится через $goal_image.onload в app.js
-	setTimeout(() => {
-		isApplyingRemote = false;
-	}, 200);
+	const seq = ++remoteGoalApplySeq;
+	const img = new Image();
+	img.onload = () => {
+		if (seq !== remoteGoalApplySeq) return;
+		isApplyingRemoteGoal = true;
+		try {
+			goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
+			goal_ctx.drawImage(img, 0, 0, goal_canvas.width, goal_canvas.height);
+			window.goal_is_custom = isCustom;
+			const el = $goal_image[0];
+			if (el && el.getAttribute("src") !== uri) {
+				el._skip_next_onload = true;
+				$goal_image.attr("src", uri);
+			}
+			calculate_similarity?.();
+			$G.triggerHandler("save-goal");
+		} finally {
+			isApplyingRemoteGoal = false;
+		}
+	};
+	img.src = uri;
 }
 
 function smartMergeWithGoal(remoteImg) {
@@ -317,22 +383,25 @@ function smartMergeWithGoal(remoteImg) {
 		}
 	}
 
-	isApplyingRemote = true;
-	undoable({
-		name: "Co-op Smart Merge",
-		icon: get_help_folder_icon("p_database.png"),
-	}, () => {
-		main_ctx.putImageData(localImgData, 0, 0);
-	});
-	captureSnapshot();
-	calculate_similarity?.();
-	isApplyingRemote = false;
+	isApplyingRemoteCanvas = true;
+	try {
+		undoable({
+			name: "Co-op Smart Merge",
+			icon: get_help_folder_icon("p_database.png"),
+		}, () => {
+			main_ctx.putImageData(localImgData, 0, 0);
+		});
+		captureSnapshot();
+		calculate_similarity?.();
+	} finally {
+		isApplyingRemoteCanvas = false;
+	}
 
 	// Рассылаем объединённый результат всей комнате
 	broadcastFullCanvas();
 }
 
-function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, remoteGoalUri) {
+function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, remoteGoalUri, remoteCustomGoal = false) {
 	const $w = $DialogWindow();
 	$w.title("Co-op Sync Conflict");
 	const remoteWins = remoteSim >= localSim;
@@ -349,14 +418,14 @@ function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, re
 	const $btnRemote = $w.$Button(
 		`Взять рисунок комнаты (${remoteSim.toFixed(1)}%)${remoteWins ? " ★" : ""}`,
 		() => {
-			if (remoteGoalUri) applyRemoteGoal(remoteGoalUri);
+			if (remoteGoalUri) applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
 			queueOrApplyRemotePatch(remoteCanvasUri, 0, 0, true);
 			$w.close();
 		}
 	);
 
 	$w.$Button("Склеить лучшее по референсу (Smart Merge)", () => {
-		if (remoteGoalUri) applyRemoteGoal(remoteGoalUri);
+		if (remoteGoalUri) applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
 		const img = new Image();
 		img.onload = () => smartMergeWithGoal(img);
 		img.src = remoteCanvasUri;
@@ -366,6 +435,7 @@ function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, re
 	const $btnLocal = $w.$Button(
 		`Перезаписать комнату своим (${localSim.toFixed(1)}%)${!remoteWins ? " ★" : ""}`,
 		() => {
+			localStateAuthoritative = true;
 			broadcastGoal();
 			broadcastFullCanvas();
 			$w.close();
@@ -450,33 +520,55 @@ function handleCoopPayload(fromId, senderName, payload) {
 	switch (payload.type) {
 		case "hello": {
 			// Новый участник зашёл — отвечаем ему своим состоянием
+			const blank = isCanvasBlank(main_canvas);
+			const customGoal = Boolean(window.goal_is_custom);
 			sendCoopMessage({
 				type: "state_offer",
 				targetId: fromId,
 				color: myColor,
 				similarity: getCurrentSimilarity(),
-				blank: isCanvasBlank(main_canvas),
-				canvas: main_canvas.toDataURL("image/png"),
-				goal: goal_canvas.toDataURL("image/png"),
-			});
+				blank,
+				customGoal,
+				canvas: blank ? null : main_canvas.toDataURL("image/png"),
+				goal: customGoal ? goal_canvas.toDataURL("image/png") : null,
+			}, `state_offer:${fromId}`);
 			break;
 		}
 		case "state_offer": {
 			if (payload.targetId && payload.targetId !== peerId) return;
+			if (initialSyncDone || localStateAuthoritative) return;
 			const localBlank = isCanvasBlank(main_canvas);
+			const localCustomGoal = Boolean(window.goal_is_custom);
+			const remoteCustomGoal = Boolean(payload.customGoal);
 			const localSim = getCurrentSimilarity();
 
 			if (payload.blank && !localBlank) {
 				// У напарника пусто, у нас есть рисунок — отдаём наш
-				broadcastGoal();
+				initialSyncDone = true;
+				if (localCustomGoal) broadcastGoal();
 				broadcastFullCanvas();
 			} else if (!payload.blank && localBlank) {
 				// У нас пусто, у напарника есть рисунок — молча берём его
-				if (payload.goal) applyRemoteGoal(payload.goal);
-				queueOrApplyRemotePatch(payload.canvas, 0, 0, true);
+				initialSyncDone = true;
+				if (payload.goal && (remoteCustomGoal || !localCustomGoal)) {
+					applyRemoteGoal(payload.goal, remoteCustomGoal);
+				}
+				if (payload.canvas) {
+					queueOrApplyRemotePatch(payload.canvas, 0, 0, true);
+				}
+			} else if (payload.blank && localBlank) {
+				// Оба холста пусты, но у кого-то может быть задан пользовательский референс
+				if (remoteCustomGoal && !localCustomGoal && payload.goal) {
+					initialSyncDone = true;
+					applyRemoteGoal(payload.goal, true);
+				} else if (!remoteCustomGoal && localCustomGoal) {
+					initialSyncDone = true;
+					broadcastGoal();
+				}
 			} else if (!payload.blank && !localBlank) {
 				// Рисовали оба — показываем выбор (или приоритет по %)
-				showConflictDialog(senderName, payload.similarity || 0, localSim, payload.canvas, payload.goal);
+				initialSyncDone = true;
+				showConflictDialog(senderName, payload.similarity || 0, localSim, payload.canvas, payload.goal, remoteCustomGoal);
 			}
 			break;
 		}
@@ -485,7 +577,11 @@ function handleCoopPayload(fromId, senderName, payload) {
 			break;
 		}
 		case "goal": {
-			applyRemoteGoal(payload.data);
+			const incomingCustom = payload.customGoal !== false;
+			if (!incomingCustom && window.goal_is_custom) {
+				break;
+			}
+			applyRemoteGoal(payload.data, incomingCustom);
 			break;
 		}
 		case "cursor": {
@@ -514,18 +610,19 @@ function broadcastFullCanvas() {
 		y: 0,
 		full: true,
 		data: main_canvas.toDataURL("image/png"),
-	});
+	}, "full_canvas");
 }
 
 function broadcastGoal() {
 	sendCoopMessage({
 		type: "goal",
+		customGoal: Boolean(window.goal_is_custom),
 		data: goal_canvas.toDataURL("image/png"),
-	});
+	}, "goal");
 }
 
 const sendDirtyPatchSoon = debounce(() => {
-	if (isApplyingRemote || !apClient || !roomTag) return;
+	if (isApplyingRemoteCanvas || !apClient || !roomTag) return;
 	const patch = computeDiffPatch();
 	if (!patch) return;
 	sendCoopMessage({
@@ -545,6 +642,9 @@ export function initCoop(client, rawRoomCode) {
 	apClient = client;
 	roomCode = cleanCode;
 	roomTag = `CoopPaint_${cleanCode}`;
+	initialSyncDone = false;
+	localStateAuthoritative = false;
+	remoteGoalApplySeq++;
 
 	// Подписываемся на тег комнаты в Archipelago, не затирая существующие теги (TrapLink и т.д.)
 	const existingTags = client.arguments?.tags || [];
@@ -562,15 +662,34 @@ export function initCoop(client, rawRoomCode) {
 	client.socket.on("bounced", handleBouncePacket);
 
 	$G.on("session-update.coop", () => {
-		if (!isApplyingRemote) {
+		if (!isApplyingRemoteCanvas) {
 			sendDirtyPatchSoon();
 		}
 	});
 
-	$G.on("save-goal.coop", () => {
-		if (!isApplyingRemote) {
-			broadcastGoal();
+	$G.on("save-goal.coop", (_e, opts) => {
+		if (isApplyingRemoteGoal) return;
+		if (!window.goal_is_custom && !opts?.userInitiated) return;
+		if (opts?.userInitiated) {
+			localStateAuthoritative = true;
+			initialSyncDone = true;
+			remoteGoalApplySeq++;
 		}
+		broadcastGoal();
+	});
+
+	$G.on("session-imported.coop", () => {
+		localStateAuthoritative = true;
+		initialSyncDone = true;
+		remoteGoalApplySeq++;
+		pendingRemotePatches.length = 0;
+		captureSnapshot();
+		broadcastGoal();
+		broadcastFullCanvas();
+	});
+
+	$G.on("session-restored.coop", () => {
+		captureSnapshot();
 	});
 
 	$G.on("pointerup.coop", () => {
@@ -592,7 +711,8 @@ export function initCoop(client, rawRoomCode) {
 	window.addEventListener("beforeunload", sendBye);
 
 	// Представляемся комнате после небольшой задержки, чтобы тег успел примениться на сервере AP
-	setTimeout(() => {
+	helloTimer = setTimeout(() => {
+		helloTimer = null;
 		sendCoopMessage({ type: "hello", color: myColor });
 	}, 400);
 }
@@ -602,6 +722,15 @@ function sendBye() {
 }
 
 export function cleanupCoop() {
+	if (helloTimer) {
+		clearTimeout(helloTimer);
+		helloTimer = null;
+	}
+	if (sendQueueTimer) {
+		clearTimeout(sendQueueTimer);
+		sendQueueTimer = null;
+	}
+	sendQueue = [];
 	if (apClient && roomTag) {
 		sendBye();
 		apClient.socket.off("bounced", handleBouncePacket);
@@ -623,4 +752,9 @@ export function cleanupCoop() {
 	apClient = null;
 	roomTag = null;
 	roomCode = "";
+	isApplyingRemoteCanvas = false;
+	isApplyingRemoteGoal = false;
+	initialSyncDone = false;
+	localStateAuthoritative = false;
+	remoteGoalApplySeq++;
 }

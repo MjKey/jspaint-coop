@@ -3,8 +3,9 @@
 /* global file_name:writable */
 /* global $app, $canvas_area, localize, magnification, main_canvas, main_ctx, redos, undos */
 import { $DialogWindow } from "./$ToolWindow.js";
+import { slotData } from "./archipelago.js";
 // import { localize } from "./app-localization.js";
-import { change_url_param, get_uris, load_image_from_uri, open_from_image_info, redo, reset_file, show_error_message, show_resource_load_error_message, undo, undoable, update_title } from "./functions.js";
+import { calculate_similarity, change_url_param, get_uris, load_image_from_uri, open_from_image_info, redo, reset_file, show_error_message, show_resource_load_error_message, undo, undoable, update_title } from "./functions.js";
 import { $G, debounce, get_help_folder_icon, image_data_match, is_discord_embed, make_canvas, to_canvas_coords } from "./helpers.js";
 import { storage_quota_exceeded } from "./manage-storage.js";
 import { showMessageBox } from "./msgbox.js";
@@ -126,10 +127,13 @@ function save_image_to_storage(key, value) {
 		})
 }
 
+let pending_imported_session = null;
+
 class LocalSession {
 	constructor(session_id) {
 		this.id = session_id;
 		this.palette = palette;
+		this._loading_session = false;
 		const ls_key = `image#${session_id}`;
 		log(`Local storage key: ${ls_key}`);
 		this.collect_session_data = () => {
@@ -140,13 +144,17 @@ class LocalSession {
 					"host": $("[name=aphost]").val(),
 					"port": $("[name=apport]").val(),
 					"slot": $("[name=apslot]").val(),
-					"pass": $("[name=appass]").val()
+					"pass": $("[name=appass]").val(),
+					"coop": $("[name=apcoop]").val()
 				},
 				colors: palette
 			});
 		};
 		// save image to storage
-		this.save_image_to_storage_immediately = () => {
+		this.save_image_to_storage_immediately = (force = false) => {
+			if (this._loading_session && !force) {
+				return;
+			}
 			const save_paused = handle_data_loss();
 			if (save_paused) {
 				return;
@@ -154,93 +162,155 @@ class LocalSession {
 			save_image_to_storage(ls_key, this.collect_session_data());
 		};
 		this.save_image_to_storage_soon = debounce(this.save_image_to_storage_immediately, 100);
-		localStore.get(ls_key, (err, data) => {
-			if (err) {
-				if (localStorageAvailable) {
-					show_error_message("Failed to retrieve image from local storage.", err);
-				} else {
-					// @TODO: DRY with storage manager message
-					showMessageBox({
-						message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
-					});
-				}
-			} else if (data) {
-				try {
-					var json_data = JSON.parse(data);
-					if (!json_data || !json_data.canvas) throw Error();
-					load_image_from_uri(json_data.canvas).then((info) => {
-						open_from_image_info(info, null, null, true, true);
-					});
-					$goal_image.attr("src", json_data.goal);
-					for (var i in json_data.connection_info) {
-						$("[name=ap" + i + "]").val(json_data.connection_info[i]);
-					}
-					this.palette = json_data.colors;
-					palette = this.palette;
-				}
-				catch (_) {
-					load_image_from_uri(data).then((info) => {
-						open_from_image_info(info, null, null, true, true);
-						localStore.get(ls_key + "_goal", (err, uri) => {
-							if (err) {
-								if (localStorageAvailable) {
-									show_error_message("Failed to retrieve goal image from local storage.", err);
-								} else {
-									// @TODO: DRY with storage manager message
-									showMessageBox({
-										message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
-									});
-								}
-							} else if (uri) {
-								load_image_from_uri(uri).then((info) => {
-									open_from_image_info(info, null, null, true, false);
-								}, (error) => {
-									show_error_message("Failed to open goal image from local storage.", error);
-								});
-							} else { }
-						});
-						localStore.get(ls_key + "_connection_info", (err, data) => {
-							if (err) {
-								if (localStorageAvailable) {
-									show_error_message("Failed to retrieve connection info from local storage.", err);
-								} else {
-									// @TODO: DRY with storage manager message
-									showMessageBox({
-										message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
-									});
-								}
-							} else if (data) {
-								var parsedData = JSON.parse(data);
-								for (var i in parsedData) {
-									$("[name=ap" + i + "]").val(parsedData[i]);
-								}
-							} else {
-							}
-						});
-						localStore.get(ls_key + "_colors", (err, data) => {
-							if (err) {
-								if (localStorageAvailable) {
-									show_error_message("Failed to retrieve palette from local storage.", err);
-								} else {
-									// @TODO: DRY with storage manager message
-									showMessageBox({
-										message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
-									});
-								}
-							} else if (data) {
-								this.palette = JSON.parse(data);
-							} else {
-							}
-						});
-					}, () => {
-						show_error_message("Failed to open image from local storage.");
-					});
-				}
-			} else {
-				// no uri so lets save the blank canvas
-				// this.save_image_to_storage_soon();
+		const restore_json_session = (raw_data, { is_import = false } = {}) => {
+			const json_data = typeof raw_data === "string" ? JSON.parse(raw_data) : raw_data;
+			if (!json_data || !json_data.canvas) {
+				throw Error("Invalid session JSON data");
 			}
-		});
+			this._loading_session = true;
+			if (json_data.connection_info && typeof json_data.connection_info === "object") {
+				for (const i in json_data.connection_info) {
+					const val = json_data.connection_info[i];
+					if (val !== undefined && val !== null) {
+						$("[name=ap" + i + "]").val(val);
+					}
+				}
+			}
+			if (Array.isArray(json_data.colors)) {
+				const restored_colors = json_data.colors.slice();
+				while (restored_colors.length < palette.length) restored_colors.push("#FFFFFF");
+				this.palette = restored_colors;
+				palette = this.palette;
+				$colorbox.rebuild_palette(palette);
+			}
+			const canvasPromise = load_image_from_uri(json_data.canvas)
+				.then((info) => open_from_image_info(info, null, null, true, true))
+				.catch((error) => {
+					show_error_message("Failed to open image from local storage.", error);
+				});
+			const goalPromise = json_data.goal
+				? new Promise((resolve) => {
+					const img = new Image();
+					img.onload = () => {
+						goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
+						goal_ctx.drawImage(img, 0, 0, goal_canvas.width, goal_canvas.height);
+						window.goal_is_custom = !String(json_data.goal).startsWith("images/archipelago/");
+						const goalImgEl = $goal_image[0];
+						if (goalImgEl && goalImgEl.getAttribute("src") !== json_data.goal) {
+							goalImgEl._skip_next_onload = true;
+							$goal_image.attr("src", json_data.goal);
+						}
+						resolve();
+					};
+					img.onerror = () => resolve();
+					img.src = json_data.goal;
+				})
+				: Promise.resolve();
+			return Promise.all([canvasPromise, goalPromise]).finally(() => {
+				this._loading_session = false;
+				if (slotData && slotData.logic_percent !== undefined) {
+					calculate_similarity();
+				}
+				if (is_import) {
+					this.save_image_to_storage_soon();
+					$G.triggerHandler("session-imported");
+				} else {
+					$G.triggerHandler("session-restored");
+				}
+			});
+		};
+		if (pending_imported_session && pending_imported_session.session_id === session_id) {
+			const imported = pending_imported_session;
+			pending_imported_session = null;
+			try {
+				restore_json_session(imported.data, { is_import: true });
+			} catch (error) {
+				this._loading_session = false;
+				show_error_message("Failed to load imported session data.", error);
+			}
+		} else {
+			localStore.get(ls_key, (err, data) => {
+				if (err) {
+					if (localStorageAvailable) {
+						show_error_message("Failed to retrieve image from local storage.", err);
+					} else {
+						// @TODO: DRY with storage manager message
+						showMessageBox({
+							message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
+						});
+					}
+				} else if (data) {
+					try {
+						var json_data = JSON.parse(data);
+						if (!json_data || !json_data.canvas) throw Error();
+						restore_json_session(json_data, { is_import: false });
+					}
+					catch (_) {
+						load_image_from_uri(data).then((info) => {
+							open_from_image_info(info, null, null, true, true);
+							localStore.get(ls_key + "_goal", (err, uri) => {
+								if (err) {
+									if (localStorageAvailable) {
+										show_error_message("Failed to retrieve goal image from local storage.", err);
+									} else {
+										// @TODO: DRY with storage manager message
+										showMessageBox({
+											message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
+										});
+									}
+								} else if (uri) {
+									load_image_from_uri(uri).then((info) => {
+										open_from_image_info(info, null, null, true, false);
+									}, (error) => {
+										show_error_message("Failed to open goal image from local storage.", error);
+									});
+								} else { }
+							});
+							localStore.get(ls_key + "_connection_info", (err, data) => {
+								if (err) {
+									if (localStorageAvailable) {
+										show_error_message("Failed to retrieve connection info from local storage.", err);
+									} else {
+										// @TODO: DRY with storage manager message
+										showMessageBox({
+											message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
+										});
+									}
+								} else if (data) {
+									var parsedData = JSON.parse(data);
+									for (var i in parsedData) {
+										if (parsedData[i] !== undefined && parsedData[i] !== null) {
+											$("[name=ap" + i + "]").val(parsedData[i]);
+										}
+									}
+								} else {
+								}
+							});
+							localStore.get(ls_key + "_colors", (err, data) => {
+								if (err) {
+									if (localStorageAvailable) {
+										show_error_message("Failed to retrieve palette from local storage.", err);
+									} else {
+										// @TODO: DRY with storage manager message
+										showMessageBox({
+											message: "Please enable local storage in your browser's settings for local backup. It may be called Cookies, Storage, or Site Data.",
+										});
+									}
+								} else if (data) {
+									this.palette = JSON.parse(data);
+								} else {
+								}
+							});
+						}, () => {
+							show_error_message("Failed to open image from local storage.");
+						});
+					}
+				} else {
+					// no uri so lets save the blank canvas
+					// this.save_image_to_storage_soon();
+				}
+			});
+		}
 		$G.on("session-update.session-hook", () => {
 			this.save_image_to_storage_soon();
 		});
@@ -1158,28 +1228,53 @@ async function import_local_session() {
 		show_error_message(localize(`Invalid session file. ${JSON.stringify(payload)}`));
 		return;
 	}
+	let payload_data;
 	try {
-		// We want to retain the existing connection info
-		let payload_data = JSON.parse(payload.data);
-		let existing_connection_info = JSON.parse(current_session.collect_session_data()).connection_info;
-		payload_data.connection_info = existing_connection_info;
-		payload.data = JSON.stringify(payload_data);
+		payload_data = typeof payload.data === "string" ? JSON.parse(payload.data) : payload.data;
+		if (!payload_data || typeof payload_data !== "object" || !payload_data.canvas) {
+			throw new Error("Missing canvas data in session file.");
+		}
+	} catch (e) {
+		show_error_message(localize("Invalid session file format."), e);
+		return;
 	}
-	catch (e) {
+
+	try {
+		// We want to retain the existing connection info (including co-op room)
+		const existing_connection_info = current_session && current_session instanceof LocalSession
+			? JSON.parse(current_session.collect_session_data()).connection_info
+			: {
+				host: $("[name=aphost]").val(),
+				port: $("[name=apport]").val(),
+				slot: $("[name=apslot]").val(),
+				pass: $("[name=appass]").val(),
+				coop: $("[name=apcoop]").val(),
+			};
+		payload_data.connection_info = existing_connection_info;
+	} catch (e) {
 		show_error_message(localize(`Error when retaining connection info: ${e.message}`), e);
 	}
+
+	if (Array.isArray(payload_data.colors)) {
+		payload_data.colors = payload_data.colors.slice();
+		while (payload_data.colors.length < palette.length) {
+			payload_data.colors.push("#FFFFFF");
+		}
+	}
+
+	payload.data = JSON.stringify(payload_data);
+	pending_imported_session = {
+		session_id: payload.session_id,
+		data: payload.data,
+	};
 
 	// Ends the session to both ensure we don't get conflicting sets and to ensure that we update the session even if the session ID is the same
 	end_current_session();
 
 	try {
 		save_image_to_storage(`image#${payload.session_id}`, payload.data);
-		var c = JSON.parse(payload.data).colors;
-		while (c.length < palette.length) c.push("#FFFFFF");
-		$colorbox.rebuild_palette(c);
 	} catch (error) {
-		show_error_message(localize("Failed to write session data to local storage."), error);
-		return;
+		log("Failed to write imported session to local storage; continuing from memory:", error);
 	}
 
 	// Switch to the imported session

@@ -26,6 +26,28 @@ $ap_options_window.$content.append('<p><label>Host: <input name="aphost" value="
 	'<p><label>Slot name: <input name="apslot"></label></p>' +
 	'<p><label>Password: <input name="appass"></label></p>' +
 	'<p><label>Co-op Room (optional): <input name="apcoop" placeholder="оставьте пустым для соло"></label></p>');
+function onDeathReceived() {
+	reset_canvas_and_history();
+	update();
+	$G.triggerHandler("session-restored");
+}
+
+function onTrapLinkBounced(packet, data) {
+	if (packet.tags.includes("TrapLink") && data.source != client.name) {
+		handleTrap(data.trap_name, true, data);
+	}
+}
+
+function onDisconnected() {
+	client.messages.off("message", onMessage);
+	client.items.off("itemsReceived", onReceive);
+	client.deathLink.off("deathReceived", onDeathReceived);
+	client.socket.off("bounced", onTrapLinkBounced);
+	client.socket.off("disconnected", onDisconnected);
+	cleanupCoop();
+	$ap_options_window.show();
+}
+
 $("<button>Connect!</button>").on("click", function () {
 	client.login($("[name=aphost]").val() + ":" + $("[name=apport]").val(), $("[name=apslot]").val(), "Paint", { "password": $("[name=appass]").val() })
 		.then(function (e) {
@@ -41,50 +63,62 @@ $("<button>Connect!</button>").on("click", function () {
 			if (slotData.version) $("#appaint-version").text("APWorld Version " + slotData.version);
 			if (slotData.final_width) final_width = slotData.final_width;
 			if (slotData.final_height) final_height = slotData.final_height;
-			goal_canvas.width = final_width;
-			goal_canvas.height = final_height;
-			$goal.width(final_width)
-			$goal.height(final_height)
-			diff_canvas.width = final_width;
-			diff_canvas.height = final_height;
-			$diff.width(final_width)
-			$diff.height(final_height)
-			sim_canvas.width = final_width;
-			sim_canvas.height = final_height;
-			$sim.width(final_width)
-			$sim.height(final_height)
-			$goal_image.attr("src", $goal_image.attr("src") ?? ("images/archipelago/" + final_width + "x" + final_height + ".png"));
+			const goalSizeChanged = goal_canvas.width !== final_width || goal_canvas.height !== final_height;
+			if (goalSizeChanged) {
+				goal_canvas.width = final_width;
+				goal_canvas.height = final_height;
+			}
+			$goal.width(final_width);
+			$goal.height(final_height);
+			if (diff_canvas.width !== final_width || diff_canvas.height !== final_height) {
+				diff_canvas.width = final_width;
+				diff_canvas.height = final_height;
+			}
+			$diff.width(final_width);
+			$diff.height(final_height);
+			if (sim_canvas.width !== final_width || sim_canvas.height !== final_height) {
+				sim_canvas.width = final_width;
+				sim_canvas.height = final_height;
+			}
+			$sim.width(final_width);
+			$sim.height(final_height);
+			const existingGoalSrc = $goal_image.attr("src");
+			if (goalSizeChanged && existingGoalSrc) {
+				const goalImgEl = $goal_image[0];
+				if (goalImgEl && goalImgEl.complete && goalImgEl.naturalWidth > 0) {
+					goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
+					goal_ctx.drawImage(goalImgEl, 0, 0, goal_canvas.width, goal_canvas.height);
+				}
+			} else if (!existingGoalSrc && !window.goal_is_custom) {
+				$goal_image.attr("src", "images/archipelago/" + final_width + "x" + final_height + ".png");
+			}
 			$G.triggerHandler("save-connection-info");
 			$G.triggerHandler("restore-colors");
 			update();
 			select_tool(default_tool);
 			if (slotData.death_link) {
 				client.deathLink.enableDeathLink();
-				client.deathLink.on("deathReceived", function () {
-					reset_canvas_and_history();
-					update();
-				});
+				client.deathLink.off("deathReceived", onDeathReceived);
+				client.deathLink.on("deathReceived", onDeathReceived);
 			}
 			if (slotData.trap_link) {
-				client.updateTags(client.arguments.tags.concat(["TrapLink"]));
-				client.socket.on("bounced", function (packet, data) {
-					if (packet.tags.includes("TrapLink") && data.source != client.name) {
-						handleTrap(data.trap_name, true, data);
-					}
-				});
+				const currentTags = client.arguments?.tags || [];
+				if (!currentTags.includes("TrapLink")) {
+					client.updateTags(currentTags.concat(["TrapLink"]));
+				}
+				client.socket.off("bounced", onTrapLinkBounced);
+				client.socket.on("bounced", onTrapLinkBounced);
 			}
 			const coopRoom = $("[name=apcoop]").val();
 			if (coopRoom && coopRoom.trim()) {
 				initCoop(client, coopRoom);
 			}
+			client.messages.off("message", onMessage);
 			client.messages.on("message", onMessage);
+			client.items.off("itemsReceived", onReceive);
 			client.items.on("itemsReceived", onReceive);
-			client.socket.on("disconnected", function () {
-				client.messages.off("message", onMessage);
-				client.items.off("itemsReceived", onReceive);
-				cleanupCoop();
-				$ap_options_window.show();
-			});
+			client.socket.off("disconnected", onDisconnected);
+			client.socket.on("disconnected", onDisconnected);
 			$ap_options_window.hide();
 		})
 		.catch(function (e) {

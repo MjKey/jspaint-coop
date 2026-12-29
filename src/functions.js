@@ -979,17 +979,40 @@ function open_from_image_info(info, callback, canceled, into_existing_session, f
 	set_magnification(default_magnification);*/
 
 	if (from_session_load) {
-		createImageBitmap(info.image || info.image_data).then(function (e) {
-			main_ctx.drawImage(e, 0, 0, e.width, e.height)
+		return createImageBitmap(info.image || info.image_data).then(function (e) {
+			if (!transparency) {
+				main_ctx.fillStyle = selected_colors.background || "#ffffff";
+				main_ctx.fillRect(0, 0, main_canvas.width, main_canvas.height);
+			} else {
+				main_ctx.clearRect(0, 0, main_canvas.width, main_canvas.height);
+			}
+			main_ctx.drawImage(e, 0, 0, e.width, e.height);
 			current_history_node.name = localize("Open");
 			current_history_node.image_data = main_ctx.getImageData(0, 0, main_canvas.width, main_canvas.height);
 			current_history_node.icon = get_help_folder_icon("p_open.png");
+			$G.triggerHandler("history-update");
+			if (slotData && slotData.logic_percent !== undefined) {
+				calculate_similarity();
+			}
+			callback?.();
 		});
 	}
 	else {
-		createImageBitmap(info.image || info.image_data).then(function (e) {
+		return createImageBitmap(info.image || info.image_data).then(function (e) {
+			goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
 			goal_ctx.drawImage(e, 0, 0, goal_canvas.width, goal_canvas.height);
-			$G.triggerHandler("save-goal");
+			const goalDataUrl = goal_canvas.toDataURL("image/png");
+			window.goal_is_custom = true;
+			const goalImgEl = $goal_image[0];
+			if (goalImgEl && goalImgEl.getAttribute("src") !== goalDataUrl) {
+				goalImgEl._skip_next_onload = true;
+				$goal_image.attr("src", goalDataUrl);
+			}
+			if (slotData && slotData.logic_percent !== undefined) {
+				calculate_similarity();
+			}
+			$G.triggerHandler("save-goal", [{ userInitiated: true }]);
+			callback?.();
 		});
 	}
 	/*apply_file_format_and_palette_info(info);

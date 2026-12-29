@@ -428,11 +428,19 @@ window.canvas_handles = canvas_handles;
 const $goal = $(goal_canvas).css("left", "810px").appendTo($canvas_area);
 var $goal_image = new Image();
 $goal_image.onload = function () {
+	if (this._skip_next_onload) {
+		this._skip_next_onload = false;
+		return;
+	}
+	goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
 	goal_ctx.drawImage(this, 0, 0, goal_canvas.width, goal_canvas.height);
+	const src = this.getAttribute("src") || "";
+	window.goal_is_custom = Boolean(src) && !src.startsWith("images/archipelago/");
 	$G.triggerHandler("save-goal");
 };
 window.$goal = $goal;
 window.$goal_image = $($goal_image);
+window.goal_is_custom = false;
 
 const $sim = $(sim_canvas).css("left", "810px").appendTo($canvas_area);
 window.$sim = $sim;

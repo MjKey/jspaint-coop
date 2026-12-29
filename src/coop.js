@@ -1,6 +1,5 @@
 // src/coop.js
 /* global $app, $canvas, $canvas_area, $goal_image, $status_area, $status_similarity, goal_canvas, goal_ctx, magnification, main_canvas, main_ctx */
-import { $DialogWindow } from "./$ToolWindow.js";
 import { calculate_similarity, undoable } from "./functions.js";
 import { $G, debounce, get_help_folder_icon, make_canvas, to_canvas_coords } from "./helpers.js";
 
@@ -15,6 +14,9 @@ const PEER_TIMEOUT_MS = 45000;
 const CURSOR_IDLE_MS = 10000;
 const HELLO_RETRY_MS = 2500;
 const OFFER_STAGGER_MS = 350;
+const CREATOR_CONFIRM_MS = 1200;
+const SIM_EPSILON = 0.001;
+const TENURE_TIE_MS = 1500;
 
 const peerId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const myColor = `hsl(${Math.floor(Math.random() * 360)}, 75%, 50%)`;
@@ -39,6 +41,10 @@ let helloTimer = null;
 let helloRetryTimer = null;
 let heartbeatTimer = null;
 let reaperTimer = null;
+let creatorConfirmTimer = null;
+let joinedRoomPerfAt = 0;
+let isRoomCreator = false;
+let lastCanvasEditAt = 0;
 let byeSent = false;
 let isProcessingRemotePatch = false;
 
@@ -421,114 +427,27 @@ function applyRemoteGoal(uri, isCustom = true) {
 	});
 }
 
-function smartMergeWithGoal(remoteImg) {
-	const w = main_canvas.width;
-	const h = main_canvas.height;
+function shouldPreferRemote(remoteSim, localSim, payload) {
+	// Приоритет 1: лучший по сходству
+	if (remoteSim > localSim + SIM_EPSILON) return true;
+	if (localSim > remoteSim + SIM_EPSILON) return false;
 
-	const remoteCanvas = make_canvas(w, h);
-	remoteCanvas.ctx.drawImage(remoteImg, 0, 0);
+	// Приоритет 2: от создателя кооп-комнаты (далее — кто дольше в комнате)
+	const remoteCreator = Boolean(payload.isRoomCreator);
+	if (remoteCreator && !isRoomCreator) return true;
+	if (isRoomCreator && !remoteCreator) return false;
 
-	const localImgData = main_ctx.getImageData(0, 0, w, h);
-	const remoteData = remoteCanvas.ctx.getImageData(0, 0, w, h).data;
-	const goalData = goal_ctx.getImageData(0, 0, Math.min(w, goal_canvas.width), Math.min(h, goal_canvas.height));
-	const gw = goalData.width;
-	const gh = goalData.height;
-	const gPixels = goalData.data;
-	const lPixels = localImgData.data;
+	const localTenure = joinedRoomPerfAt ? Math.max(0, performance.now() - joinedRoomPerfAt) : 0;
+	const remoteTenure = Number(payload.roomTenureMs) || 0;
+	if (remoteTenure > localTenure + TENURE_TIE_MS) return true;
+	if (localTenure > remoteTenure + TENURE_TIE_MS) return false;
 
-	for (let y = 0; y < h; y++) {
-		for (let x = 0; x < w; x++) {
-			const i = (y * w + x) * 4;
-			if (x >= gw || y >= gh) continue;
-			const gi = (y * gw + x) * 4;
+	// Приоритет 3: последний изменённый (при полном равенстве берём входящий)
+	const remoteMod = Number(payload.lastModifiedAt) || 0;
+	if (remoteMod > lastCanvasEditAt) return true;
+	if (lastCanvasEditAt > remoteMod) return false;
 
-			const gr = gPixels[gi], gg = gPixels[gi + 1], gb = gPixels[gi + 2];
-
-			const dLocal =
-				(lPixels[i] - gr) ** 2 +
-				(lPixels[i + 1] - gg) ** 2 +
-				(lPixels[i + 2] - gb) ** 2;
-
-			const dRemote =
-				(remoteData[i] - gr) ** 2 +
-				(remoteData[i + 1] - gg) ** 2 +
-				(remoteData[i + 2] - gb) ** 2;
-
-			if (dRemote < dLocal) {
-				lPixels[i] = remoteData[i];
-				lPixels[i + 1] = remoteData[i + 1];
-				lPixels[i + 2] = remoteData[i + 2];
-				lPixels[i + 3] = remoteData[i + 3];
-			}
-		}
-	}
-
-	isApplyingRemoteCanvas = true;
-	try {
-		undoable({
-			name: "Co-op Smart Merge",
-			icon: get_help_folder_icon("p_database.png"),
-		}, () => {
-			main_ctx.putImageData(localImgData, 0, 0);
-		});
-		captureSnapshot();
-	} finally {
-		isApplyingRemoteCanvas = false;
-	}
-
-	// Рассылаем объединённый результат всей комнате
-	broadcastFullCanvas();
-}
-
-function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, remoteGoalUri, remoteCustomGoal = false) {
-	const $w = $DialogWindow();
-	$w.title("Co-op Sync Conflict");
-	const remoteWins = remoteSim >= localSim;
-
-	const $intro = $("<p>").text("Оба игрока уже начали рисовать.");
-	const $stats = $("<p>")
-		.append($("<b>").text("Твой прогресс: "))
-		.append(document.createTextNode(`${localSim.toFixed(1)}%`))
-		.append($("<br>"))
-		.append($("<b>").text("В комнате ("))
-		.append($("<b>").text(remoteName || "Player"))
-		.append($("<b>").text("): "))
-		.append(document.createTextNode(`${remoteSim.toFixed(1)}%`));
-	const $ask = $("<p>").text("Как синхронизировать холст?");
-	$w.$main.append($intro, $stats, $ask);
-
-	const $btnRemote = $w.$Button(
-		`Взять рисунок комнаты (${remoteSim.toFixed(1)}%)${remoteWins ? " ★" : ""}`,
-		() => {
-			if (remoteGoalUri) applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
-			if (remoteCanvasUri) enqueueRemotePatch(remoteCanvasUri, 0, 0, true);
-			$w.close();
-		}
-	);
-
-	$w.$Button("Склеить лучшее по референсу (Smart Merge)", async () => {
-		$w.close();
-		if (remoteGoalUri) {
-			await applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
-		}
-		if (!remoteCanvasUri) return;
-		const img = new Image();
-		img.onload = () => smartMergeWithGoal(img);
-		img.src = remoteCanvasUri;
-	});
-
-	const $btnLocal = $w.$Button(
-		`Перезаписать комнату своим (${localSim.toFixed(1)}%)${!remoteWins ? " ★" : ""}`,
-		() => {
-			localStateAuthoritative = true;
-			broadcastGoal();
-			broadcastFullCanvas();
-			$w.close();
-		}
-	);
-
-	$w.center();
-	(remoteWins ? $btnRemote : $btnLocal).focus();
+	return true;
 }
 
 // --- Курсоры напарников и обслуживание комнаты ---
@@ -640,6 +559,9 @@ function sendHello() {
 		color: myColor,
 		blank: isCanvasBlank(main_canvas),
 		customGoal: Boolean(window.goal_is_custom),
+		isRoomCreator,
+		roomTenureMs: Math.max(0, Math.round(performance.now() - joinedRoomPerfAt)),
+		lastModifiedAt: lastCanvasEditAt,
 		canvasHash: computeCanvasHash(main_canvas),
 		goalHash: computeCanvasHash(goal_canvas),
 	});
@@ -656,6 +578,9 @@ function sendStateOffer(targetId) {
 		similarity: getCurrentSimilarity(),
 		blank,
 		customGoal,
+		isRoomCreator,
+		roomTenureMs: Math.max(0, Math.round(performance.now() - joinedRoomPerfAt)),
+		lastModifiedAt: lastCanvasEditAt,
 		canvasHash: computeCanvasHash(main_canvas),
 		goalHash: computeCanvasHash(goal_canvas),
 		canvas: blank ? null : main_canvas.toDataURL("image/png"),
@@ -672,6 +597,13 @@ function handleCoopPayload(fromId, senderName, payload) {
 			break;
 		}
 		case "hello": {
+			const localTenure = Math.max(0, Math.round(performance.now() - joinedRoomPerfAt));
+			const remoteTenure = Number(payload.roomTenureMs) || 0;
+			if (!initialSyncDone && creatorConfirmTimer && peers.size === 1 && peers.has(fromId) && localTenure > remoteTenure) {
+				clearTimeout(creatorConfirmTimer);
+				creatorConfirmTimer = null;
+				isRoomCreator = true;
+			}
 			const localCustomGoal = Boolean(window.goal_is_custom);
 			const remoteCustomGoal = Boolean(payload.customGoal);
 			const localCanvasHash = computeCanvasHash(main_canvas);
@@ -687,6 +619,8 @@ function handleCoopPayload(fromId, senderName, payload) {
 					targetId: fromId,
 					color: myColor,
 					inSync: true,
+					isRoomCreator,
+					roomTenureMs: localTenure,
 				});
 				break;
 			}
@@ -709,14 +643,32 @@ function handleCoopPayload(fromId, senderName, payload) {
 		}
 		case "state_ack": {
 			cancelPendingOffer(payload.targetId);
-			if ((!payload.targetId || payload.targetId === peerId) && payload.inSync) {
-				initialSyncDone = true;
+			if (!payload.targetId || payload.targetId === peerId) {
+				const localTenure = joinedRoomPerfAt ? Math.max(0, performance.now() - joinedRoomPerfAt) : 0;
+				if (payload.isRoomCreator || (Number(payload.roomTenureMs) || 0) > localTenure + TENURE_TIE_MS) {
+					if (creatorConfirmTimer) {
+						clearTimeout(creatorConfirmTimer);
+						creatorConfirmTimer = null;
+					}
+					isRoomCreator = false;
+				}
+				if (payload.inSync) {
+					initialSyncDone = true;
+				}
 			}
 			break;
 		}
 		case "state_offer": {
 			cancelPendingOffer(payload.targetId);
 			if (payload.targetId && payload.targetId !== peerId) return;
+			const localTenure = joinedRoomPerfAt ? Math.max(0, performance.now() - joinedRoomPerfAt) : 0;
+			if (payload.isRoomCreator || (Number(payload.roomTenureMs) || 0) > localTenure + TENURE_TIE_MS) {
+				if (creatorConfirmTimer) {
+					clearTimeout(creatorConfirmTimer);
+					creatorConfirmTimer = null;
+				}
+				isRoomCreator = false;
+			}
 			if (initialSyncDone || localStateAuthoritative) return;
 			const localBlank = isCanvasBlank(main_canvas);
 			const localCustomGoal = Boolean(window.goal_is_custom);
@@ -747,7 +699,7 @@ function handleCoopPayload(fromId, senderName, payload) {
 					broadcastGoal();
 				}
 			} else if (!payload.blank && !localBlank) {
-				// Если холсты уже побайтно совпадают — не показываем диалог конфликта
+				// Если холсты уже побайтно совпадают — ничего не перезаписываем
 				if (payload.canvasHash && payload.canvasHash === computeCanvasHash(main_canvas)) {
 					initialSyncDone = true;
 					if (remoteCustomGoal && !localCustomGoal && payload.goal) {
@@ -755,9 +707,20 @@ function handleCoopPayload(fromId, senderName, payload) {
 					}
 					break;
 				}
-				// Рисовали оба по-разному — показываем выбор (или приоритет по %)
+				// Автоматическое разрешение: лучший по сходству > от создателя комнаты > последний
 				initialSyncDone = true;
-				showConflictDialog(senderName, payload.similarity || 0, localSim, payload.canvas, payload.goal, remoteCustomGoal);
+				if (shouldPreferRemote(payload.similarity || 0, localSim, payload)) {
+					if (payload.goal && (remoteCustomGoal || !localCustomGoal)) {
+						applyRemoteGoal(payload.goal, remoteCustomGoal);
+					}
+					if (payload.canvas) {
+						enqueueRemotePatch(payload.canvas, 0, 0, true);
+					}
+				} else {
+					localStateAuthoritative = true;
+					if (localCustomGoal) broadcastGoal();
+					broadcastFullCanvas();
+				}
 			}
 			break;
 		}
@@ -834,6 +797,9 @@ export function initCoop(client, rawRoomCode) {
 	roomTag = `CoopPaint_${cleanCode}`;
 	initialSyncDone = false;
 	localStateAuthoritative = false;
+	joinedRoomPerfAt = performance.now();
+	isRoomCreator = false;
+	lastCanvasEditAt = isCanvasBlank(main_canvas) ? 0 : Date.now();
 	byeSent = false;
 	remoteGoalApplySeq++;
 
@@ -854,6 +820,7 @@ export function initCoop(client, rawRoomCode) {
 
 	$G.on("session-update.coop", () => {
 		if (!isApplyingRemoteCanvas) {
+			lastCanvasEditAt = Date.now();
 			sendDirtyPatchSoon();
 		}
 	});
@@ -872,6 +839,7 @@ export function initCoop(client, rawRoomCode) {
 	$G.on("session-imported.coop", () => {
 		localStateAuthoritative = true;
 		initialSyncDone = true;
+		lastCanvasEditAt = Date.now();
 		remoteGoalApplySeq++;
 		remotePatchQueue.length = 0;
 		captureSnapshot();
@@ -880,6 +848,9 @@ export function initCoop(client, rawRoomCode) {
 	});
 
 	$G.on("session-restored.coop", () => {
+		if (!isCanvasBlank(main_canvas)) {
+			lastCanvasEditAt = Date.now();
+		}
 		captureSnapshot();
 	});
 
@@ -923,6 +894,14 @@ export function initCoop(client, rawRoomCode) {
 	}, HEARTBEAT_INTERVAL_MS);
 
 	reaperTimer = setInterval(reapPeers, REAPER_INTERVAL_MS);
+
+	// Если после приветствия в комнате никого нет — считаемся создателем комнаты
+	creatorConfirmTimer = setTimeout(() => {
+		creatorConfirmTimer = null;
+		if (peers.size === 0 && !initialSyncDone) {
+			isRoomCreator = true;
+		}
+	}, CREATOR_CONFIRM_MS);
 }
 
 function sendBye() {
@@ -944,6 +923,10 @@ export function cleanupCoop() {
 	if (heartbeatTimer) {
 		clearInterval(heartbeatTimer);
 		heartbeatTimer = null;
+	}
+	if (creatorConfirmTimer) {
+		clearTimeout(creatorConfirmTimer);
+		creatorConfirmTimer = null;
 	}
 	if (reaperTimer) {
 		clearInterval(reaperTimer);
@@ -996,6 +979,9 @@ export function cleanupCoop() {
 	isApplyingRemoteGoal = false;
 	initialSyncDone = false;
 	localStateAuthoritative = false;
+	isRoomCreator = false;
+	joinedRoomPerfAt = 0;
+	lastCanvasEditAt = 0;
 	byeSent = false;
 	remoteGoalApplySeq++;
 }

@@ -29,6 +29,7 @@ $ap_options_window.$content.append('<p><label>Host: <input name="aphost" value="
 function onDeathReceived() {
 	reset_canvas_and_history();
 	update();
+	$G.triggerHandler("session-restored");
 }
 
 function onTrapLinkBounced(packet, data) {

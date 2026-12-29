@@ -1,5 +1,5 @@
 // src/coop.js
-/* global $app, $canvas, $goal_image, $status_area, $status_similarity, goal_canvas, goal_ctx, magnification, main_canvas, main_ctx */
+/* global $app, $canvas, $canvas_area, $goal_image, $status_area, $status_similarity, goal_canvas, goal_ctx, magnification, main_canvas, main_ctx */
 import { $DialogWindow } from "./$ToolWindow.js";
 import { calculate_similarity, undoable } from "./functions.js";
 import { $G, debounce, get_help_folder_icon, make_canvas, to_canvas_coords } from "./helpers.js";
@@ -9,6 +9,12 @@ const CHUNK_BATCH_SIZE = 4;
 const CHUNK_INTERVAL_MS = 15;
 const CHUNK_TTL_MS = 30000;
 const CURSOR_THROTTLE_MS = 80;
+const HEARTBEAT_INTERVAL_MS = 15000;
+const REAPER_INTERVAL_MS = 5000;
+const PEER_TIMEOUT_MS = 45000;
+const CURSOR_IDLE_MS = 10000;
+const HELLO_RETRY_MS = 2500;
+const OFFER_STAGGER_MS = 350;
 
 const peerId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const myColor = `hsl(${Math.floor(Math.random() * 360)}, 75%, 50%)`;
@@ -30,10 +36,16 @@ let cursorLastSent = 0;
 let sendQueue = [];
 let sendQueueTimer = null;
 let helloTimer = null;
+let helloRetryTimer = null;
+let heartbeatTimer = null;
+let reaperTimer = null;
+let byeSent = false;
+let isProcessingRemotePatch = false;
 
-const peers = new Map(); // peerId -> { name, color, $cursor, lastSeen }
+const peers = new Map(); // peerId -> { name, color, $cursor, lastSeen, lastCursorMove }
 const chunkBuffers = new Map(); // msgId -> { parts: [], received: 0, total: 0, createdAt }
-const pendingRemotePatches = []; // очередь патчей, пришедших пока зажата мышь
+const remotePatchQueue = []; // сериализованная FIFO-очередь удалённых патчей
+const pendingOfferTimers = new Map(); // targetId -> timeoutId
 
 // --- Вспомогательные функции ---
 
@@ -58,6 +70,20 @@ function isCanvasBlank(canvas) {
 		}
 	}
 	return true;
+}
+
+function computeCanvasHash(canvas) {
+	const ctx = canvas.getContext("2d");
+	const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+	// 32-bit FNV-1a с учётом размеров холста
+	let hash = 0x811c9dc5;
+	hash = Math.imul(hash ^ canvas.width, 0x01000193);
+	hash = Math.imul(hash ^ canvas.height, 0x01000193);
+	for (let i = 0; i < data.length; i++) {
+		hash ^= data[i];
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return (hash >>> 0).toString(16);
 }
 
 function captureSnapshot() {
@@ -161,18 +187,40 @@ function updateStatusBadge() {
 	if (!$statusCoop) return;
 	const count = peers.size + 1;
 	$statusCoop.text(`Co-op [${roomCode}]: ${count}`);
+	const myName = apClient?.name ? `Вы (${apClient.name})` : "Вы";
+	const names = [myName, ...Array.from(peers.values()).map((p) => p.name || "Player")];
+	$statusCoop.attr("title", `В комнате: ${names.join(", ")}`);
 }
 
 // --- Транспорт поверх AP Bounce (с чанкингом и очередью отправки) ---
 
+function canSendBounce() {
+	return Boolean(apClient && roomTag && apClient.authenticated !== false);
+}
+
+function safeBounce(packet) {
+	if (!canSendBounce()) return false;
+	try {
+		apClient.bounce({ tags: [roomTag] }, packet);
+		return true;
+	} catch (err) {
+		console.warn("[Co-op] Bounce failed:", err);
+		return false;
+	}
+}
+
 function pumpSendQueue() {
-	if (!apClient || !roomTag || sendQueue.length === 0) {
+	if (!canSendBounce() || sendQueue.length === 0) {
 		sendQueueTimer = null;
 		return;
 	}
 	const batch = sendQueue.splice(0, CHUNK_BATCH_SIZE);
 	for (const item of batch) {
-		apClient.bounce({ tags: [roomTag] }, item.packet);
+		if (!safeBounce(item.packet)) {
+			sendQueue = [];
+			sendQueueTimer = null;
+			return;
+		}
 	}
 	if (sendQueue.length > 0) {
 		sendQueueTimer = setTimeout(pumpSendQueue, CHUNK_INTERVAL_MS);
@@ -182,14 +230,14 @@ function pumpSendQueue() {
 }
 
 function sendCoopMessage(payload, category = null) {
-	if (!apClient || !roomTag) return;
+	if (!canSendBounce()) return;
 	if (category) {
 		sendQueue = sendQueue.filter((item) => item.category !== category);
 	}
 	const serialized = JSON.stringify(payload);
 
 	if (serialized.length <= CHUNK_SIZE) {
-		apClient.bounce({ tags: [roomTag] }, {
+		safeBounce({
 			coop: true,
 			peerId,
 			sender: apClient.name,
@@ -223,6 +271,15 @@ function pruneChunkBuffers() {
 		if (now - entry.createdAt > CHUNK_TTL_MS) {
 			chunkBuffers.delete(msgId);
 		}
+	}
+}
+
+function cancelPendingOffer(targetId) {
+	if (!targetId) return;
+	const tid = pendingOfferTimers.get(targetId);
+	if (tid !== undefined) {
+		clearTimeout(tid);
+		pendingOfferTimers.delete(targetId);
 	}
 }
 
@@ -262,30 +319,33 @@ function handleBouncePacket(packet, data) {
 	}
 }
 
-// --- Применение удалённых данных ---
+// --- Применение удалённых данных (сериализованная FIFO-очередь) ---
 
-function queueOrApplyRemotePatch(uri, x = 0, y = 0, isFull = false) {
-	if (window.pointer_active) {
-		pendingRemotePatches.push({ uri, x, y, isFull });
-		return;
+function enqueueRemotePatch(uri, x = 0, y = 0, isFull = false) {
+	if (!uri) return;
+	if (isFull) {
+		for (let i = remotePatchQueue.length - 1; i >= 0; i--) {
+			if (!remotePatchQueue[i].isFull) {
+				remotePatchQueue.splice(i, 1);
+			}
+		}
 	}
-	applyRemoteImage(uri, x, y, isFull);
+	remotePatchQueue.push({ uri, x, y, isFull });
+	processNextRemotePatch();
 }
 
-function flushPendingRemotePatches() {
-	if (window.pointer_active || pendingRemotePatches.length === 0) return;
-	const batch = pendingRemotePatches.splice(0, pendingRemotePatches.length);
-	for (const p of batch) {
-		applyRemoteImage(p.uri, p.x, p.y, p.isFull);
-	}
-}
+function processNextRemotePatch() {
+	if (isProcessingRemotePatch || window.pointer_active || remotePatchQueue.length === 0) return;
 
-function applyRemoteImage(uri, x = 0, y = 0, isFull = false) {
+	const item = remotePatchQueue.shift();
+	isProcessingRemotePatch = true;
+
 	const img = new Image();
 	img.onload = () => {
-		// Если игрок успел зажать мышь, пока картинка декодировалась — откладываем
+		// Если игрок успел зажать мышь, пока картинка декодировалась — возвращаем патч в начало очереди
 		if (window.pointer_active) {
-			pendingRemotePatches.push({ uri, x, y, isFull });
+			remotePatchQueue.unshift(item);
+			isProcessingRemotePatch = false;
 			return;
 		}
 
@@ -295,50 +355,70 @@ function applyRemoteImage(uri, x = 0, y = 0, isFull = false) {
 				name: "Co-op Sync",
 				icon: get_help_folder_icon("p_database.png"),
 			}, () => {
-				if (isFull) {
-					main_ctx.clearRect(0, 0, main_canvas.width, main_canvas.height);
+				if (item.isFull) {
+					if (!window.transparency) {
+						main_ctx.fillStyle = "#ffffff";
+						main_ctx.fillRect(0, 0, main_canvas.width, main_canvas.height);
+					} else {
+						main_ctx.clearRect(0, 0, main_canvas.width, main_canvas.height);
+					}
 				}
-				main_ctx.drawImage(img, x, y);
+				main_ctx.drawImage(img, item.x, item.y);
 			});
 
 			// Не трогаем неотправленные локальные штрихи — дорисовываем в снимок только чужие пиксели
-			if (isFull || !prevSnapshotCanvas) {
+			if (item.isFull || !prevSnapshotCanvas) {
 				captureSnapshot();
 			} else {
-				prevSnapshotCanvas.ctx.drawImage(img, x, y);
+				prevSnapshotCanvas.ctx.drawImage(img, item.x, item.y);
 			}
-
-			calculate_similarity?.();
 		} finally {
 			isApplyingRemoteCanvas = false;
+			isProcessingRemotePatch = false;
+			processNextRemotePatch();
 		}
 	};
-	img.src = uri;
+	img.onerror = () => {
+		console.warn("[Co-op] Failed to decode remote patch image.");
+		isProcessingRemotePatch = false;
+		processNextRemotePatch();
+	};
+	img.src = item.uri;
 }
 
 function applyRemoteGoal(uri, isCustom = true) {
-	if (!uri) return;
+	if (!uri) return Promise.resolve();
 	const seq = ++remoteGoalApplySeq;
-	const img = new Image();
-	img.onload = () => {
-		if (seq !== remoteGoalApplySeq) return;
-		isApplyingRemoteGoal = true;
-		try {
-			goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
-			goal_ctx.drawImage(img, 0, 0, goal_canvas.width, goal_canvas.height);
-			window.goal_is_custom = isCustom;
-			const el = $goal_image[0];
-			if (el && el.getAttribute("src") !== uri) {
-				el._skip_next_onload = true;
-				$goal_image.attr("src", uri);
+	return new Promise((resolve) => {
+		const img = new Image();
+		img.onload = () => {
+			if (seq !== remoteGoalApplySeq) {
+				resolve();
+				return;
 			}
-			calculate_similarity?.();
-			$G.triggerHandler("save-goal");
-		} finally {
-			isApplyingRemoteGoal = false;
-		}
-	};
-	img.src = uri;
+			isApplyingRemoteGoal = true;
+			try {
+				goal_ctx.clearRect(0, 0, goal_canvas.width, goal_canvas.height);
+				goal_ctx.drawImage(img, 0, 0, goal_canvas.width, goal_canvas.height);
+				window.goal_is_custom = isCustom;
+				const el = $goal_image[0];
+				if (el && el.getAttribute("src") !== uri) {
+					el._skip_next_onload = true;
+					$goal_image.attr("src", uri);
+				}
+				calculate_similarity?.();
+				$G.triggerHandler("save-goal");
+			} finally {
+				isApplyingRemoteGoal = false;
+				resolve();
+			}
+		};
+		img.onerror = () => {
+			console.warn("[Co-op] Failed to decode remote goal image.");
+			resolve();
+		};
+		img.src = uri;
+	});
 }
 
 function smartMergeWithGoal(remoteImg) {
@@ -392,7 +472,6 @@ function smartMergeWithGoal(remoteImg) {
 			main_ctx.putImageData(localImgData, 0, 0);
 		});
 		captureSnapshot();
-		calculate_similarity?.();
 	} finally {
 		isApplyingRemoteCanvas = false;
 	}
@@ -406,30 +485,36 @@ function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, re
 	$w.title("Co-op Sync Conflict");
 	const remoteWins = remoteSim >= localSim;
 
-	$w.$main.append(`
-		<p>Оба игрока уже начали рисовать.</p>
-		<p>
-			<b>Твой прогресс:</b> ${localSim.toFixed(1)}%<br>
-			<b>В комнате (${remoteName}):</b> ${remoteSim.toFixed(1)}%
-		</p>
-		<p>Как синхронизировать холст?</p>
-	`);
+	const $intro = $("<p>").text("Оба игрока уже начали рисовать.");
+	const $stats = $("<p>")
+		.append($("<b>").text("Твой прогресс: "))
+		.append(document.createTextNode(`${localSim.toFixed(1)}%`))
+		.append($("<br>"))
+		.append($("<b>").text("В комнате ("))
+		.append($("<b>").text(remoteName || "Player"))
+		.append($("<b>").text("): "))
+		.append(document.createTextNode(`${remoteSim.toFixed(1)}%`));
+	const $ask = $("<p>").text("Как синхронизировать холст?");
+	$w.$main.append($intro, $stats, $ask);
 
 	const $btnRemote = $w.$Button(
 		`Взять рисунок комнаты (${remoteSim.toFixed(1)}%)${remoteWins ? " ★" : ""}`,
 		() => {
 			if (remoteGoalUri) applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
-			queueOrApplyRemotePatch(remoteCanvasUri, 0, 0, true);
+			if (remoteCanvasUri) enqueueRemotePatch(remoteCanvasUri, 0, 0, true);
 			$w.close();
 		}
 	);
 
-	$w.$Button("Склеить лучшее по референсу (Smart Merge)", () => {
-		if (remoteGoalUri) applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
+	$w.$Button("Склеить лучшее по референсу (Smart Merge)", async () => {
+		$w.close();
+		if (remoteGoalUri) {
+			await applyRemoteGoal(remoteGoalUri, remoteCustomGoal);
+		}
+		if (!remoteCanvasUri) return;
 		const img = new Image();
 		img.onload = () => smartMergeWithGoal(img);
 		img.src = remoteCanvasUri;
-		$w.close();
 	});
 
 	const $btnLocal = $w.$Button(
@@ -446,10 +531,11 @@ function showConflictDialog(remoteName, remoteSim, localSim, remoteCanvasUri, re
 	(remoteWins ? $btnRemote : $btnLocal).focus();
 }
 
-// --- Курсоры напарников ---
+// --- Курсоры напарников и обслуживание комнаты ---
 
 function ensurePeer(id, name, color) {
 	let peer = peers.get(id);
+	const now = Date.now();
 	if (!peer) {
 		const $wrapper = $("<div>").addClass("user-cursor coop-cursor").css({
 			position: "absolute",
@@ -489,11 +575,17 @@ function ensurePeer(id, name, color) {
 		});
 
 		$wrapper.append(cursorCanvas, $label);
-		peer = { name, color, $cursor: $wrapper, lastSeen: Date.now() };
+		peer = { name, color, $cursor: $wrapper, lastSeen: now, lastCursorMove: 0 };
 		peers.set(id, peer);
 		updateStatusBadge();
+	} else {
+		if (name && peer.name !== name) {
+			peer.name = name;
+			updateStatusBadge();
+		}
+		if (color) peer.color = color;
 	}
-	peer.lastSeen = Date.now();
+	peer.lastSeen = now;
 	return peer;
 }
 
@@ -503,38 +595,127 @@ function updatePeerCursor(id, name, color, x, y, away) {
 		peer.$cursor.hide();
 		return;
 	}
-	const rect = window.canvas_bounding_client_rect;
+	peer.lastCursorMove = Date.now();
+	const rect = main_canvas?.getBoundingClientRect?.() || window.canvas_bounding_client_rect;
 	if (!rect) return;
+	const left = rect.left + magnification * x;
+	const top = rect.top + magnification * y;
+	const areaRect = (typeof $canvas_area !== "undefined" && $canvas_area?.[0]?.getBoundingClientRect)
+		? $canvas_area[0].getBoundingClientRect()
+		: null;
+	if (areaRect && (left < areaRect.left || left > areaRect.right || top < areaRect.top || top > areaRect.bottom)) {
+		peer.$cursor.hide();
+		return;
+	}
 	peer.$cursor.css({
 		display: "block",
-		left: rect.left + magnification * x,
-		top: rect.top + magnification * y,
+		left,
+		top,
 	});
 }
 
+function reapPeers() {
+	const now = Date.now();
+	let changed = false;
+	for (const [id, peer] of peers.entries()) {
+		if (now - peer.lastSeen > PEER_TIMEOUT_MS) {
+			peer.$cursor.remove();
+			peers.delete(id);
+			changed = true;
+		} else if (peer.lastCursorMove && now - peer.lastCursorMove > CURSOR_IDLE_MS) {
+			peer.$cursor.hide();
+		}
+	}
+	if (changed) {
+		updateStatusBadge();
+	}
+}
+
 // --- Обработка входящих сообщений ---
+
+function sendHello() {
+	if (!canSendBounce()) return;
+	sendCoopMessage({
+		type: "hello",
+		color: myColor,
+		blank: isCanvasBlank(main_canvas),
+		customGoal: Boolean(window.goal_is_custom),
+		canvasHash: computeCanvasHash(main_canvas),
+		goalHash: computeCanvasHash(goal_canvas),
+	});
+}
+
+function sendStateOffer(targetId) {
+	if (!canSendBounce()) return;
+	const blank = isCanvasBlank(main_canvas);
+	const customGoal = Boolean(window.goal_is_custom);
+	sendCoopMessage({
+		type: "state_offer",
+		targetId,
+		color: myColor,
+		similarity: getCurrentSimilarity(),
+		blank,
+		customGoal,
+		canvasHash: computeCanvasHash(main_canvas),
+		goalHash: computeCanvasHash(goal_canvas),
+		canvas: blank ? null : main_canvas.toDataURL("image/png"),
+		goal: customGoal ? goal_canvas.toDataURL("image/png") : null,
+	}, `state_offer:${targetId}`);
+}
 
 function handleCoopPayload(fromId, senderName, payload) {
 	ensurePeer(fromId, senderName, payload.color);
 
 	switch (payload.type) {
+		case "ping": {
+			// ensurePeer уже обновил lastSeen
+			break;
+		}
 		case "hello": {
-			// Новый участник зашёл — отвечаем ему своим состоянием
-			const blank = isCanvasBlank(main_canvas);
-			const customGoal = Boolean(window.goal_is_custom);
-			sendCoopMessage({
-				type: "state_offer",
-				targetId: fromId,
-				color: myColor,
-				similarity: getCurrentSimilarity(),
-				blank,
-				customGoal,
-				canvas: blank ? null : main_canvas.toDataURL("image/png"),
-				goal: customGoal ? goal_canvas.toDataURL("image/png") : null,
-			}, `state_offer:${fromId}`);
+			const localCustomGoal = Boolean(window.goal_is_custom);
+			const remoteCustomGoal = Boolean(payload.customGoal);
+			const localCanvasHash = computeCanvasHash(main_canvas);
+			const localGoalHash = computeCanvasHash(goal_canvas);
+			const alreadyInSync = Boolean(payload.canvasHash)
+				&& payload.canvasHash === localCanvasHash
+				&& ((!localCustomGoal && !remoteCustomGoal) || (Boolean(payload.goalHash) && payload.goalHash === localGoalHash));
+
+			if (alreadyInSync) {
+				cancelPendingOffer(fromId);
+				sendCoopMessage({
+					type: "state_ack",
+					targetId: fromId,
+					color: myColor,
+					inSync: true,
+				});
+				break;
+			}
+
+			// Детерминированный выбор ответчика без «владельца комнаты»:
+			// если создатель вышел, следующий оставшийся участник автоматически получает rank 0
+			const activeIds = [peerId, ...peers.keys()].filter((id) => id !== fromId).sort();
+			const rank = Math.max(0, activeIds.indexOf(peerId));
+			cancelPendingOffer(fromId);
+			if (rank === 0) {
+				sendStateOffer(fromId);
+			} else {
+				const tid = setTimeout(() => {
+					pendingOfferTimers.delete(fromId);
+					sendStateOffer(fromId);
+				}, rank * OFFER_STAGGER_MS);
+				pendingOfferTimers.set(fromId, tid);
+			}
+			break;
+		}
+		case "state_ack": {
+			cancelPendingOffer(payload.targetId);
+			if ((!payload.targetId || payload.targetId === peerId) && payload.inSync) {
+				initialSyncDone = true;
+			}
 			break;
 		}
 		case "state_offer": {
+			cancelPendingOffer(payload.targetId);
 			if (payload.targetId && payload.targetId !== peerId) return;
 			if (initialSyncDone || localStateAuthoritative) return;
 			const localBlank = isCanvasBlank(main_canvas);
@@ -554,7 +735,7 @@ function handleCoopPayload(fromId, senderName, payload) {
 					applyRemoteGoal(payload.goal, remoteCustomGoal);
 				}
 				if (payload.canvas) {
-					queueOrApplyRemotePatch(payload.canvas, 0, 0, true);
+					enqueueRemotePatch(payload.canvas, 0, 0, true);
 				}
 			} else if (payload.blank && localBlank) {
 				// Оба холста пусты, но у кого-то может быть задан пользовательский референс
@@ -566,14 +747,22 @@ function handleCoopPayload(fromId, senderName, payload) {
 					broadcastGoal();
 				}
 			} else if (!payload.blank && !localBlank) {
-				// Рисовали оба — показываем выбор (или приоритет по %)
+				// Если холсты уже побайтно совпадают — не показываем диалог конфликта
+				if (payload.canvasHash && payload.canvasHash === computeCanvasHash(main_canvas)) {
+					initialSyncDone = true;
+					if (remoteCustomGoal && !localCustomGoal && payload.goal) {
+						applyRemoteGoal(payload.goal, true);
+					}
+					break;
+				}
+				// Рисовали оба по-разному — показываем выбор (или приоритет по %)
 				initialSyncDone = true;
 				showConflictDialog(senderName, payload.similarity || 0, localSim, payload.canvas, payload.goal, remoteCustomGoal);
 			}
 			break;
 		}
 		case "patch": {
-			queueOrApplyRemotePatch(payload.data, payload.x, payload.y, payload.full);
+			enqueueRemotePatch(payload.data, payload.x, payload.y, payload.full);
 			break;
 		}
 		case "goal": {
@@ -589,6 +778,7 @@ function handleCoopPayload(fromId, senderName, payload) {
 			break;
 		}
 		case "bye": {
+			cancelPendingOffer(fromId);
 			const peer = peers.get(fromId);
 			if (peer) {
 				peer.$cursor.remove();
@@ -622,7 +812,7 @@ function broadcastGoal() {
 }
 
 const sendDirtyPatchSoon = debounce(() => {
-	if (isApplyingRemoteCanvas || !apClient || !roomTag) return;
+	if (isApplyingRemoteCanvas || !canSendBounce()) return;
 	const patch = computeDiffPatch();
 	if (!patch) return;
 	sendCoopMessage({
@@ -644,6 +834,7 @@ export function initCoop(client, rawRoomCode) {
 	roomTag = `CoopPaint_${cleanCode}`;
 	initialSyncDone = false;
 	localStateAuthoritative = false;
+	byeSent = false;
 	remoteGoalApplySeq++;
 
 	// Подписываемся на тег комнаты в Archipelago, не затирая существующие теги (TrapLink и т.д.)
@@ -682,7 +873,7 @@ export function initCoop(client, rawRoomCode) {
 		localStateAuthoritative = true;
 		initialSyncDone = true;
 		remoteGoalApplySeq++;
-		pendingRemotePatches.length = 0;
+		remotePatchQueue.length = 0;
 		captureSnapshot();
 		broadcastGoal();
 		broadcastFullCanvas();
@@ -693,7 +884,7 @@ export function initCoop(client, rawRoomCode) {
 	});
 
 	$G.on("pointerup.coop", () => {
-		setTimeout(flushPendingRemotePatches, 0);
+		setTimeout(processNextRemotePatch, 0);
 	});
 
 	$canvas.on("pointermove.coop", (e) => {
@@ -709,15 +900,35 @@ export function initCoop(client, rawRoomCode) {
 	});
 
 	window.addEventListener("beforeunload", sendBye);
+	window.addEventListener("pagehide", sendBye);
 
 	// Представляемся комнате после небольшой задержки, чтобы тег успел примениться на сервере AP
 	helloTimer = setTimeout(() => {
 		helloTimer = null;
-		sendCoopMessage({ type: "hello", color: myColor });
+		sendHello();
 	}, 400);
+
+	// Если никто не ответил с первого раза (например, тег ещё применялся), пробуем ещё раз
+	helloRetryTimer = setTimeout(() => {
+		helloRetryTimer = null;
+		if (peers.size === 0 && canSendBounce()) {
+			sendHello();
+		}
+	}, HELLO_RETRY_MS);
+
+	heartbeatTimer = setInterval(() => {
+		if (canSendBounce()) {
+			sendCoopMessage({ type: "ping", color: myColor });
+		}
+	}, HEARTBEAT_INTERVAL_MS);
+
+	reaperTimer = setInterval(reapPeers, REAPER_INTERVAL_MS);
 }
 
 function sendBye() {
+	if (byeSent) return;
+	if (!canSendBounce()) return;
+	byeSent = true;
 	sendCoopMessage({ type: "bye" });
 }
 
@@ -726,26 +937,55 @@ export function cleanupCoop() {
 		clearTimeout(helloTimer);
 		helloTimer = null;
 	}
+	if (helloRetryTimer) {
+		clearTimeout(helloRetryTimer);
+		helloRetryTimer = null;
+	}
+	if (heartbeatTimer) {
+		clearInterval(heartbeatTimer);
+		heartbeatTimer = null;
+	}
+	if (reaperTimer) {
+		clearInterval(reaperTimer);
+		reaperTimer = null;
+	}
 	if (sendQueueTimer) {
 		clearTimeout(sendQueueTimer);
 		sendQueueTimer = null;
 	}
+	for (const tid of pendingOfferTimers.values()) {
+		clearTimeout(tid);
+	}
+	pendingOfferTimers.clear();
 	sendQueue = [];
+
 	if (apClient && roomTag) {
-		sendBye();
+		try {
+			if (apClient.authenticated !== false) {
+				sendBye();
+				const currentTags = apClient.arguments?.tags || [];
+				if (currentTags.includes(roomTag)) {
+					apClient.updateTags(currentTags.filter((t) => t !== roomTag));
+				}
+			}
+		} catch (err) {
+			console.warn("[Co-op] Cleanup error:", err);
+		}
 		apClient.socket.off("bounced", handleBouncePacket);
 	}
 	sendDirtyPatchSoon.cancel();
 	$G.off(".coop");
 	$canvas.off(".coop");
 	window.removeEventListener("beforeunload", sendBye);
+	window.removeEventListener("pagehide", sendBye);
 
 	for (const peer of peers.values()) {
 		peer.$cursor.remove();
 	}
 	peers.clear();
 	chunkBuffers.clear();
-	pendingRemotePatches.length = 0;
+	remotePatchQueue.length = 0;
+	isProcessingRemotePatch = false;
 
 	$statusCoop?.remove();
 	$statusCoop = null;
@@ -756,5 +996,6 @@ export function cleanupCoop() {
 	isApplyingRemoteGoal = false;
 	initialSyncDone = false;
 	localStateAuthoritative = false;
+	byeSent = false;
 	remoteGoalApplySeq++;
 }
